@@ -1,0 +1,150 @@
+name: BE7000 a73 apk feed autobuild
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Build mode'
+        required: true
+        default: 'incremental'
+        type: choice
+        options:
+          - incremental
+          - all
+          - regex
+      pattern:
+        description: 'Package regex (only for mode=regex), e.g. ^luci-app-'
+        required: false
+        default: ''
+      days:
+        description: 'Lookback days for incremental mode'
+        required: false
+        default: '1'
+      publish:
+        description: 'Where to publish the built apk feed'
+        required: true
+        default: 'artifact'
+        type: choice
+        options:
+          - artifact
+          - release
+          - none
+  repository_dispatch:
+    types: [build-feed]
+  schedule:
+    - cron: '0 18 * * *'
+
+permissions:
+  contents: write
+
+env:
+  TZ: Asia/Shanghai
+  SOURCE_REPO: zh8416/openwrt
+  SOURCE_BRANCH: main
+  ARCH: aarch64_cortex-a73
+  TARGET: qualcommbe/ipq95xx
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y build-essential libncurses-dev zlib1g-dev \
+            gawk git gettext libssl-dev xsltproc rsync wget unzip python3 \
+            libelf-dev libgmp3-dev libmpc-dev bc autopoint upx dwarves ccache zstd
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_BRANCH }}
+          path: openwrt
+          fetch-depth: 0
+
+      - name: Update feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Prepare config
+        working-directory: openwrt
+        run: |
+          MODE="${{ github.event.inputs.mode || github.event.client_payload.mode || 'incremental' }}"
+          if [ "$MODE" = "all" ]; then
+            echo 'CONFIG_ALL=y' >> .config
+          fi
+          make defconfig
+          make -j$(nproc) tools/install
+          make -j$(nproc) toolchain/install
+
+      - name: Build package list
+        id: pkgs
+        working-directory: openwrt
+        run: |
+          MODE="${{ github.event.inputs.mode || github.event.client_payload.mode || 'incremental' }}"
+          PATTERN="${{ github.event.inputs.pattern || github.event.client_payload.pattern || '' }}"
+          DAYS="${{ github.event.inputs.days || github.event.client_payload.days || '1' }}"
+          python3 ../scripts/list_packages.py \
+            --mode "$MODE" --pattern "$PATTERN" --days "$DAYS" --out ../pkgs.txt
+          echo "count=$(wc -l < ../pkgs.txt)" >> "$GITHUB_OUTPUT"
+          head -20 ../pkgs.txt
+
+      - name: Compile packages
+        working-directory: openwrt
+        run: |
+          mkdir -p ../error_logs
+          while read -r pkg; do
+            [ -z "$pkg" ] && continue
+            echo "=== compiling $pkg ==="
+            make "package/$pkg/compile" -j$(nproc) || \
+              make "package/$pkg/compile" -j1 V=s 2>&1 | tee "../error_logs/error_$pkg.log" || true
+          done < ../pkgs.txt
+
+      - name: Generate apk indexes
+        working-directory: openwrt
+        run: make package/index
+
+      - name: Package feed archive
+        run: |
+          mkdir -p out
+          tar -I zstd -cf out/a73-apk-feed.tar.zst -C openwrt/bin .
+          ls -lh out/
+
+      - name: Upload artifact
+        if: ${{ github.event.inputs.publish == 'artifact' || (!github.event.inputs.publish && !github.event.client_payload.publish) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: a73-apk-feed
+          path: out/a73-apk-feed.tar.zst
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ github.event.inputs.publish == 'release' || github.event.client_payload.publish == 'release' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: feed-${{ github.run_number }}
+          name: a73 apk feed #${{ github.run_number }}
+          files: out/a73-apk-feed.tar.zst
+          fail_on_unmatched_files: true
+
+      - name: Sync to Cloudflare R2 (optional)
+        if: ${{ secrets.R2_ENDPOINT != '' && secrets.R2_ACCESS_KEY_ID != '' }}
+        run: |
+          curl -sSL https://rclone.org/install.sh | sudo bash
+          mkdir -p ~/.config/rclone
+          cat > ~/.config/rclone/rclone.conf <<EOF
+          [r2]
+          type = s3
+          provider = Cloudflare
+          access_key_id = ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret_access_key = ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          endpoint = ${{ secrets.R2_ENDPOINT }}
+          acl = private
+          EOF
+          rclone sync openwrt/bin r2:${{ secrets.R2_BUCKET }}/a73/ --progress
