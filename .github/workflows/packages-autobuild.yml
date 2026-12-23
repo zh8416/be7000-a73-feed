@@ -28,7 +28,7 @@ on:
         required: true
         default: 'artifact'
         type: choice
-        options: [artifact, release, none]
+        options: [artifact, release, pages, none]
   repository_dispatch:
     types: [build-feed]
   schedule:
@@ -36,6 +36,12 @@ on:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
 
 env:
   TZ: Asia/Shanghai
@@ -259,6 +265,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout feed repo
         uses: actions/checkout@v4
@@ -317,3 +326,29 @@ jobs:
           name: a73 apk feed #${{ github.run_number }}
           files: a73-apk-feed.tar.zst
           fail_on_unmatched_files: true
+
+      - name: Prepare Pages site
+        if: ${{ inputs.publish == 'pages' || github.event_name == 'schedule' }}
+        run: |
+          set -e
+          mkdir -p site
+          cp -a feed/. site/
+          touch site/.nojekyll
+          size_mb=$(du -sm site | cut -f1)
+          echo "PAGES_SITE_MB=${size_mb}"
+          find site -name '*.apk' -size +30M -printf '%s %p\n' | sort -rn | head -10
+          if [ "$size_mb" -gt 1000 ]; then
+            echo "::error::Pages site ${size_mb}MB exceeds GitHub Pages 1GB limit; exclude large packages from packages/ and rebuild"
+            exit 1
+          fi
+
+      - name: Upload Pages artifact
+        if: ${{ inputs.publish == 'pages' || github.event_name == 'schedule' }}
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        if: ${{ inputs.publish == 'pages' || github.event_name == 'schedule' }}
+        id: deployment
+        uses: actions/deploy-pages@v4
