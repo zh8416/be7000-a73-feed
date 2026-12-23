@@ -169,8 +169,8 @@ jobs:
           # SDK provides prebuilt toolchain/host tools; source tree keeps target/vermagic exact
           mkdir -p sdk_extract
           tar -I zstd -xf sdk.tar.zst -C sdk_extract
-          cp -a sdk_extract/openwrt-sdk-*/staging_dir/. openwrt/staging_dir/
-          cp -a sdk_extract/openwrt-sdk-*/build_dir/. openwrt/build_dir/
+          cp -r sdk_extract/openwrt-sdk-*/staging_dir/. openwrt/staging_dir/
+          cp -r sdk_extract/openwrt-sdk-*/build_dir/. openwrt/build_dir/
           rm -rf sdk_extract sdk.tar.zst
           cp configs/be7000-a73.config openwrt/.config
           printf '%s\n' '${{ secrets.APK_PRIVATE_KEY }}' > openwrt/private-key.pem
