@@ -1,34 +1,34 @@
-name: BE7000 a73 apk feed autobuild
+name: BE7000 a73 apk feed autobuild (SDK sharded)
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Build mode'
+        description: 'Package selection mode'
         required: true
-        default: 'incremental'
+        default: 'all'
         type: choice
-        options:
-          - incremental
-          - all
-          - regex
+        options: [all, incremental, regex]
       pattern:
-        description: 'Package regex (only for mode=regex), e.g. ^luci-app-'
+        description: 'Regex for mode=regex'
         required: false
         default: ''
       days:
-        description: 'Lookback days for incremental mode'
+        description: 'Lookback days for mode=incremental'
         required: false
         default: '1'
+      shards:
+        description: 'Parallel build shards'
+        required: true
+        default: '6'
+        type: choice
+        options: ['6', '4', '8', '1']
       publish:
-        description: 'Where to publish the built apk feed'
+        description: 'Publish target'
         required: true
         default: 'artifact'
         type: choice
-        options:
-          - artifact
-          - release
-          - none
+        options: [artifact, release, none]
   repository_dispatch:
     types: [build-feed]
   schedule:
@@ -40,15 +40,82 @@ permissions:
 env:
   TZ: Asia/Shanghai
   SOURCE_REPO: zh8416/openwrt
-  SOURCE_BRANCH: main
+  SOURCE_REF: d86a0a440cdbdf43da5c80386f7d2a2165be3424
   ARCH: aarch64_cortex-a73
-  TARGET: qualcommbe/ipq95xx
+  SDK_URL: https://downloads.openwrt.org/snapshots/targets/qualcommbe/ipq95xx/openwrt-sdk-qualcommbe-ipq95xx_gcc-15.3.0_musl.Linux-x86_64.tar.zst
+  SDK_SHA: 049dcd706b9f994ece5519c30820267537326df3bf70ab6d0bdfd3c30e87d53a
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+      count: ${{ steps.gen.outputs.count }}
+    steps:
+      - name: Checkout feed repo
+        uses: actions/checkout@v4
+
+      - name: Download pinned source tree
+        run: |
+          set -e
+          curl -fsSL --retry 3 -o src.tar.gz \
+            "https://github.com/${SOURCE_REPO}/archive/${SOURCE_REF}.tar.gz"
+          mkdir -p src
+          tar -xzf src.tar.gz -C src --strip-components=1
+          rm -f src.tar.gz
+          echo "SOURCE_SHA=$(git -C src rev-parse HEAD 2>/dev/null || echo ${SOURCE_REF})" >> $GITHUB_ENV
+
+      - name: Install feeds
+        working-directory: src
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate shards
+        id: gen
+        run: |
+          MODE="${{ inputs.mode || github.event.client_payload.mode || 'all' }}"
+          PATTERN="${{ inputs.pattern || github.event.client_payload.pattern || '' }}"
+          DAYS="${{ inputs.days || github.event.client_payload.days || '1' }}"
+          SHARDS="${{ inputs.shards || github.event.client_payload.shards || '6' }}"
+          python3 scripts/gen_shards.py --root src --mode "$MODE" --pattern "$PATTERN" \
+            --days "$DAYS" --shards "$SHARDS" --out-dir shards
+          echo "matrix=$(cat shards/matrix.json)" >> "$GITHUB_OUTPUT"
+          echo "count=$(cat shards/shard-*.txt | grep -c .)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload shard lists
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-lists
+          path: shards/
+          retention-days: 7
+
   build:
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    name: Build shard ${{ matrix.shard }} (${{ matrix.count }} pkgs)
+    env:
+      SHARD: ${{ matrix.shard }}
     steps:
+      - name: Checkout feed repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: coder-xiaomo/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
       - name: Install build dependencies
         run: |
           sudo -E apt-get -qq update
@@ -58,93 +125,195 @@ jobs:
           sudo -E apt-get -qq autoremove --purge
           sudo -E apt-get -qq clean
 
-      - name: Checkout source
-        uses: actions/checkout@v4
+      - name: Restore SDK cache
+        id: sdk-cache
+        uses: actions/cache/restore@v4
         with:
-          repository: ${{ env.SOURCE_REPO }}
-          ref: ${{ env.SOURCE_BRANCH }}
-          path: openwrt
-          fetch-depth: 0
+          path: sdk.tar.zst
+          key: openwrt-sdk-qualcommbe-ipq95xx-${{ env.SDK_SHA }}
 
-      - name: Update feeds
-        working-directory: openwrt
+      - name: Download OpenWrt SDK
         run: |
+          set -e
+          if [ -s sdk.tar.zst ] && [ "$(sha256sum sdk.tar.zst | awk '{print $1}')" = "${SDK_SHA}" ]; then
+            echo "SDK cache hit and verified"
+          else
+            rm -f sdk.tar.zst
+            curl -fsSL --retry 3 --connect-timeout 10 -o sdk.tar.zst "${SDK_URL}"
+            echo "${SDK_SHA}  sdk.tar.zst" | sha256sum -c -
+          fi
+
+      - name: Save SDK cache
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: sdk.tar.zst
+          key: openwrt-sdk-qualcommbe-ipq95xx-${{ env.SDK_SHA }}
+
+      - name: Prepare source + SDK + large dirs on /mnt
+        run: |
+          set -e
+          curl -fsSL --retry 3 -o src.tar.gz \
+            "https://github.com/${SOURCE_REPO}/archive/${SOURCE_REF}.tar.gz"
+          mkdir -p openwrt
+          tar -xzf src.tar.gz -C openwrt --strip-components=1
+          rm -f src.tar.gz
+
+          # kiddin9 strategy: symlink bulky build dirs to the larger /mnt volume
+          sudo mkdir -p -m 777 /mnt/openwrt/build_dir /mnt/openwrt/staging_dir /mnt/openwrt/dl
+          ln -sfn /mnt/openwrt/build_dir openwrt/build_dir
+          ln -sfn /mnt/openwrt/staging_dir openwrt/staging_dir
+          ln -sfn /mnt/openwrt/dl openwrt/dl
+
+          # SDK provides prebuilt toolchain/host tools; source tree keeps target/vermagic exact
+          mkdir -p sdk_extract
+          tar -I zstd -xf sdk.tar.zst -C sdk_extract
+          cp -a sdk_extract/openwrt-sdk-*/staging_dir/. openwrt/staging_dir/
+          cp -a sdk_extract/openwrt-sdk-*/build_dir/. openwrt/build_dir/
+          rm -rf sdk_extract sdk.tar.zst
+          cp configs/be7000-a73.config openwrt/.config
+          printf '%s\n' '${{ secrets.APK_PRIVATE_KEY }}' > openwrt/private-key.pem
+          chmod 600 openwrt/private-key.pem
+
+          cd openwrt
           ./scripts/feeds update -a
           ./scripts/feeds install -a
-
-      - name: Prepare config
-        working-directory: openwrt
-        run: |
-          MODE="${{ github.event.inputs.mode || github.event.client_payload.mode || 'incremental' }}"
-          if [ "$MODE" = "all" ]; then
-            echo 'CONFIG_ALL=y' >> .config
-          fi
           make defconfig
-          make -j$(nproc) tools/install
-          make -j$(nproc) toolchain/install
+          df -hT / /mnt
 
-      - name: Build package list
-        id: pkgs
-        working-directory: openwrt
+      - name: Configure ccache
         run: |
-          MODE="${{ github.event.inputs.mode || github.event.client_payload.mode || 'incremental' }}"
-          PATTERN="${{ github.event.inputs.pattern || github.event.client_payload.pattern || '' }}"
-          DAYS="${{ github.event.inputs.days || github.event.client_payload.days || '1' }}"
-          python3 ../scripts/list_packages.py \
-            --mode "$MODE" --pattern "$PATTERN" --days "$DAYS" --out ../pkgs.txt
-          echo "count=$(wc -l < ../pkgs.txt)" >> "$GITHUB_OUTPUT"
-          head -20 ../pkgs.txt
+          mkdir -p .ccache
+          cat > .ccache/ccache.conf <<'EOF'
+          max_size = 1.5G
+          compiler_check = %compiler% -dumpmachine; %compiler% -dumpversion
+          hash_dir = false
+          sloppiness = file_macro,locale,time_macros,include_file_mtime,include_file_ctime
+          EOF
+          echo "CCACHE_DIR=${GITHUB_WORKSPACE}/.ccache" >> $GITHUB_ENV
+          echo "CONFIG_CCACHE=y" >> openwrt/.config
+          ( cd openwrt && make defconfig )
+          ccache -z
 
-      - name: Compile packages
-        working-directory: openwrt
+      - name: Download shard list
+        uses: actions/download-artifact@v4
+        with:
+          name: shard-lists
+          path: shard-lists
+
+      - name: Compile shard packages
         run: |
-          mkdir -p ../error_logs
-          while read -r pkg; do
+          set +e
+          cd openwrt
+          n=0
+          fail=0
+          while IFS= read -r pkg; do
             [ -z "$pkg" ] && continue
-            echo "=== compiling $pkg ==="
-            make "package/$pkg/compile" -j$(nproc) || \
-              make "package/$pkg/compile" -j1 V=s 2>&1 | tee "../error_logs/error_$pkg.log" || true
-          done < ../pkgs.txt
+            n=$((n+1))
+            echo "=== [shard ${SHARD} ${n}/${{ matrix.count }}] $pkg ==="
+            make "package/${pkg}/compile" -j$(nproc) >/tmp/build_${SHARD}.log 2>&1
+            rc=$?
+            if [ "$rc" -ne 0 ]; then
+              fail=$((fail+1))
+              echo "::warning::FAILED $pkg (rc=$rc)"
+              tail -25 /tmp/build_${SHARD}.log
+            fi
+            if [ $((n % 12)) -eq 0 ]; then
+              echo "--- progress ${n}/${{ matrix.count }} fail=${fail} ---"
+              df -hT / /mnt | tail -3
+              avail=$(df -P /mnt | awk 'NR==2{print $4}')
+              if [ "${avail:-99999999}" -lt 15000000 ]; then
+                echo "Disk guard: reclaiming stale build_dir entries"
+                find /mnt/openwrt/build_dir/target-* -maxdepth 1 -mindepth 1 -mmin +15 -exec rm -rf {} + 2>/dev/null || true
+                rm -rf tmp/go-build 2>/dev/null || true
+              fi
+            fi
+          done < "../shard-lists/shard-${SHARD}.txt"
+          echo "SHARD_SUMMARY shard=${SHARD} built=${n} failed=${fail}"
+          echo "failed=${fail}" >> $GITHUB_ENV
+          ccache -s || true
+          df -hT / /mnt
 
-      - name: Generate apk indexes
-        working-directory: openwrt
-        run: make package/index
-
-      - name: Package feed archive
+      - name: Upload shard apk archive
+        if: always()
         run: |
           mkdir -p out
-          tar -I zstd -cf out/a73-apk-feed.tar.zst -C openwrt/bin .
-          ls -lh out/
+          if [ -d "openwrt/bin/packages/${ARCH}" ]; then
+            tar -I zstd -cf "out/shard-${SHARD}.tar.zst" -C "openwrt/bin/packages/${ARCH}" .
+            ls -lh "out/shard-${SHARD}.tar.zst"
+          else
+            echo "No apk output for shard ${SHARD}"
+            mkdir -p "out/empty-${SHARD}" && touch "out/empty-${SHARD}/.keep"
+          fi
 
-      - name: Upload artifact
-        if: ${{ github.event.inputs.publish == 'artifact' || (!github.event.inputs.publish && !github.event.client_payload.publish) }}
+      - name: Upload shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-shard-${{ matrix.shard }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  merge:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout feed repo
+        uses: actions/checkout@v4
+
+      - name: Download all shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: apk-shard-*
+          path: shards
+          merge-multiple: false
+
+      - name: Restore SDK cache
+        uses: actions/cache/restore@v4
+        with:
+          path: sdk.tar.zst
+          key: openwrt-sdk-qualcommbe-ipq95xx-${{ env.SDK_SHA }}
+
+      - name: Merge and generate apk indexes
+        run: |
+          set -e
+          mkdir -p feed/${ARCH} sdk_extract
+          for f in shards/apk-shard-*/*.tar.zst; do
+            [ -f "$f" ] || continue
+            tar -I zstd -xf "$f" -C "feed/${ARCH}"
+          done
+          tar -I zstd -xf sdk.tar.zst -C sdk_extract
+          APK="$PWD/$(echo sdk_extract/openwrt-sdk-*/staging_dir/host/bin/apk)"
+          TOP="$PWD"
+          printf '%s\n' '${{ secrets.APK_PRIVATE_KEY }}' > private-key.pem
+          cp configs/be7000-a73-public-key.pem public-key.pem
+          chmod 600 private-key.pem
+          for d in feed/${ARCH}/*/; do
+            [ -d "$d" ] || continue
+            ( cd "$d" && ls *.apk >/dev/null 2>&1 ) || continue
+            ( cd "$d" && "$APK" mkndx --root "$TOP" --keys-dir "$TOP" \
+                --allow-untrusted --sign "$TOP/private-key.pem" --output packages.adb *.apk )
+          done
+          echo "APK_COUNT=$(find feed/${ARCH} -name '*.apk' | wc -l)"
+          du -sh feed/${ARCH}
+          tar -I zstd -cf a73-apk-feed.tar.zst -C feed .
+          ls -lh a73-apk-feed.tar.zst
+
+      - name: Upload final feed artifact
+        if: ${{ inputs.publish != 'release' }}
         uses: actions/upload-artifact@v4
         with:
           name: a73-apk-feed
-          path: out/a73-apk-feed.tar.zst
+          path: a73-apk-feed.tar.zst
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: ${{ github.event.inputs.publish == 'release' || github.event.client_payload.publish == 'release' }}
+        if: ${{ inputs.publish == 'release' || github.event.client_payload.publish == 'release' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: feed-${{ github.run_number }}
           name: a73 apk feed #${{ github.run_number }}
-          files: out/a73-apk-feed.tar.zst
+          files: a73-apk-feed.tar.zst
           fail_on_unmatched_files: true
-
-      - name: Sync to Cloudflare R2 (optional)
-        if: ${{ secrets.R2_ENDPOINT != '' && secrets.R2_ACCESS_KEY_ID != '' }}
-        run: |
-          curl -sSL https://rclone.org/install.sh | sudo bash
-          mkdir -p ~/.config/rclone
-          cat > ~/.config/rclone/rclone.conf <<EOF
-          [r2]
-          type = s3
-          provider = Cloudflare
-          access_key_id = ${{ secrets.R2_ACCESS_KEY_ID }}
-          secret_access_key = ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          endpoint = ${{ secrets.R2_ENDPOINT }}
-          acl = private
-          EOF
-          rclone sync openwrt/bin r2:${{ secrets.R2_BUCKET }}/a73/ --progress
