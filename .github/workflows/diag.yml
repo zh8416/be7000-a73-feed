@@ -45,6 +45,12 @@ jobs:
           cp -r sdk_extract/openwrt-sdk-*/staging_dir/. openwrt/staging_dir/
           cp -r sdk_extract/openwrt-sdk-*/build_dir/. openwrt/build_dir/
           rm -rf sdk_extract sdk.tar.zst
+          # SDK ships a53 toolchain; mirror its aarch64 toolchain/sysroot to a73 dirs
+          rm -rf /mnt/openwrt/staging_dir/toolchain-aarch64_cortex-a73_gcc-15.3.0_musl
+          cp -r /mnt/openwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl /mnt/openwrt/staging_dir/toolchain-aarch64_cortex-a73_gcc-15.3.0_musl
+          cp -r /mnt/openwrt/staging_dir/target-aarch64_cortex-a53_musl /mnt/openwrt/staging_dir/target-aarch64_cortex-a73_musl
+          cp -r /mnt/openwrt/build_dir/target-aarch64_cortex-a53_musl /mnt/openwrt/build_dir/target-aarch64_cortex-a73_musl
+          ls -la /mnt/openwrt/staging_dir/toolchain-aarch64_cortex-a73_gcc-15.3.0_musl/lib/libgcc_s.so.*
           cp configs/be7000-a73.config openwrt/.config
           cd openwrt
           ./scripts/feeds update -a
@@ -81,3 +87,12 @@ jobs:
           echo "RC=$?"
           tail -40 /tmp/pkg_sdk.log
           find bin/packages -name '*.apk' | head -20
+
+      - name: Try plain single package with a73 mirror
+        continue-on-error: true
+        working-directory: openwrt
+        run: |
+          make package/feeds/luci/luci-app-rustdesk-server/compile -j1 > /tmp/pkg_plain2.log 2>&1 || true
+          echo "RC=$?"
+          tail -40 /tmp/pkg_plain2.log
+          find bin/packages -name '*.apk' -printf '%p %s\n'
