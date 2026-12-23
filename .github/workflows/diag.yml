@@ -1,0 +1,83 @@
+name: Diagnose toolchain build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TZ: Asia/Shanghai
+  SOURCE_REPO: zh8416/openwrt
+  SOURCE_REF: d86a0a440cdbdf43da5c80386f7d2a2165be3424
+  SDK_URL: https://downloads.openwrt.org/snapshots/targets/qualcommbe/ipq95xx/openwrt-sdk-qualcommbe-ipq95xx_gcc-15.3.0_musl.Linux-x86_64.tar.zst
+  SDK_SHA: 049dcd706b9f994ece5519c30820267537326df3bf70ab6d0bdfd3c30e87d53a
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout feed repo
+        uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install -y build-essential libncurses-dev zlib1g-dev gawk git gettext libssl-dev xsltproc rsync wget python3 libelf-dev libgmp3-dev libmpc-dev bc autopoint zstd
+          sudo -E apt-get -qq clean
+
+      - name: Prepare source + SDK
+        run: |
+          set -e
+          curl -fsSL --retry 3 -o src.tar.gz "https://github.com/${SOURCE_REPO}/archive/${SOURCE_REF}.tar.gz"
+          mkdir -p openwrt
+          tar -xzf src.tar.gz -C openwrt --strip-components=1
+          rm -f src.tar.gz
+          sudo mkdir -p -m 777 /mnt/openwrt/build_dir /mnt/openwrt/staging_dir /mnt/openwrt/dl
+          ln -sfn /mnt/openwrt/build_dir openwrt/build_dir
+          ln -sfn /mnt/openwrt/staging_dir openwrt/staging_dir
+          ln -sfn /mnt/openwrt/dl openwrt/dl
+          curl -fsSL --retry 3 -o sdk.tar.zst "${SDK_URL}"
+          echo "${SDK_SHA}  sdk.tar.zst" | sha256sum -c -
+          mkdir -p sdk_extract
+          tar -I zstd -xf sdk.tar.zst -C sdk_extract
+          cp -r sdk_extract/openwrt-sdk-*/staging_dir/. openwrt/staging_dir/
+          cp -r sdk_extract/openwrt-sdk-*/build_dir/. openwrt/build_dir/
+          rm -rf sdk_extract sdk.tar.zst
+          cp configs/be7000-a73.config openwrt/.config
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          make defconfig
+          echo "=== staging_dir ==="
+          ls -la staging_dir/
+          echo "=== build_dir ==="
+          ls -la build_dir/
+          echo "=== toolchain stamps ==="
+          find staging_dir build_dir -maxdepth 3 -name 'stamp*' | head -30
+
+      - name: Try plain toolchain compile
+        continue-on-error: true
+        working-directory: openwrt
+        run: |
+          make package/libs/toolchain/compile -j1 V=s > /tmp/toolchain_plain.log 2>&1
+          echo "RC=$?"
+          tail -60 /tmp/toolchain_plain.log
+
+      - name: Try SDK=1 toolchain compile
+        continue-on-error: true
+        working-directory: openwrt
+        run: |
+          make SDK=1 package/libs/toolchain/compile -j1 V=s > /tmp/toolchain_sdk.log 2>&1
+          echo "RC=$?"
+          tail -60 /tmp/toolchain_sdk.log
+
+      - name: Try SDK=1 single package
+        continue-on-error: true
+        working-directory: openwrt
+        run: |
+          make SDK=1 package/feeds/luci/luci-app-rustdesk-server/compile -j1 > /tmp/pkg_sdk.log 2>&1
+          echo "RC=$?"
+          tail -40 /tmp/pkg_sdk.log
+          find bin/packages -name '*.apk' | head -20
