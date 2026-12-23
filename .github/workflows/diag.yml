@@ -61,15 +61,15 @@ jobs:
         continue-on-error: true
         working-directory: openwrt
         run: |
-          make package/libs/toolchain/compile -j1 V=s > /tmp/toolchain_plain.log 2>&1
+          make package/libs/toolchain/compile -j1 V=s > /tmp/toolchain_plain.log 2>&1 || true
           echo "RC=$?"
-          tail -60 /tmp/toolchain_plain.log
+          tail -90 /tmp/toolchain_plain.log
 
       - name: Try SDK=1 toolchain compile
         continue-on-error: true
         working-directory: openwrt
         run: |
-          make SDK=1 package/libs/toolchain/compile -j1 V=s > /tmp/toolchain_sdk.log 2>&1
+          make SDK=1 package/libs/toolchain/compile -j1 V=s > /tmp/toolchain_sdk.log 2>&1 || true
           echo "RC=$?"
           tail -60 /tmp/toolchain_sdk.log
 
@@ -77,7 +77,7 @@ jobs:
         continue-on-error: true
         working-directory: openwrt
         run: |
-          make SDK=1 package/feeds/luci/luci-app-rustdesk-server/compile -j1 > /tmp/pkg_sdk.log 2>&1
+          make SDK=1 package/feeds/luci/luci-app-rustdesk-server/compile -j1 > /tmp/pkg_sdk.log 2>&1 || true
           echo "RC=$?"
           tail -40 /tmp/pkg_sdk.log
           find bin/packages -name '*.apk' | head -20
