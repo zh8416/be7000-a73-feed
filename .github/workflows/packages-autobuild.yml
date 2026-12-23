@@ -178,6 +178,12 @@ jobs:
           cp -r sdk_extract/openwrt-sdk-*/staging_dir/. openwrt/staging_dir/
           cp -r sdk_extract/openwrt-sdk-*/build_dir/. openwrt/build_dir/
           rm -rf sdk_extract sdk.tar.zst
+          # Official ipq95xx SDK ships a53 toolchain; mirror aarch64 toolchain/sysroot to a73
+          # so package/libs/toolchain can find libgcc_s.so.* and vermagic matches the device.
+          rm -rf /mnt/openwrt/staging_dir/toolchain-aarch64_cortex-a73_gcc-15.3.0_musl
+          cp -r /mnt/openwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl /mnt/openwrt/staging_dir/toolchain-aarch64_cortex-a73_gcc-15.3.0_musl
+          cp -r /mnt/openwrt/staging_dir/target-aarch64_cortex-a53_musl /mnt/openwrt/staging_dir/target-aarch64_cortex-a73_musl
+          cp -r /mnt/openwrt/build_dir/target-aarch64_cortex-a53_musl /mnt/openwrt/build_dir/target-aarch64_cortex-a73_musl
           cp configs/be7000-a73.config openwrt/.config
           printf '%s\n' '${{ secrets.APK_PRIVATE_KEY }}' > openwrt/private-key.pem
           chmod 600 openwrt/private-key.pem
@@ -240,6 +246,10 @@ jobs:
           echo "failed=${fail}" >> $GITHUB_ENV
           ccache -s || true
           df -hT / /mnt
+          if [ "$n" -gt 0 ] && [ "$fail" -gt $((n * 8 / 10)) ]; then
+            echo "::error::Shard ${SHARD} failure rate ${fail}/${n} exceeds 80%, aborting"
+            exit 1
+          fi
 
       - name: Upload shard apk archive
         if: always()
@@ -307,6 +317,10 @@ jobs:
           done
           echo "APK_COUNT=$(find feed/${ARCH} -name '*.apk' | wc -l)"
           du -sh feed/${ARCH}
+          if [ "$(find feed/${ARCH} -name '*.apk' | wc -l)" -eq 0 ]; then
+            echo "::error::No apk produced from all shards"
+            exit 1
+          fi
           tar -I zstd -cf a73-apk-feed.tar.zst -C feed .
           ls -lh a73-apk-feed.tar.zst
 
